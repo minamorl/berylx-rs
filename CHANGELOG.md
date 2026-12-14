@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- Node-level retry and throttling combinators: `Node::retry`, `Node::retry_with`,
+  and `Node::throttle`, with DOT / Mermaid graph rendering and `DryRun`
+  short-circuiting (no sleeping or quota consumption during dry runs).
+- `RetryPolicy<S>` with attempt limits, `Backoff` strategies (`ExponentialJitter`,
+  `Exponential`, `Linear`, `Fixed`, `None`), `max_delay` caps, error filtering
+  (`when`, `when_code`, `when_codes`), dynamic delay hooks (`with_delay_for` for
+  `Retry-After` hints), `RetryState::Carry` vs `RetryState::Rewind`, and
+  per-attempt throttling (`with_throttle`).
+- `Throttle` (shareable, zero-dependency, thread-safe GCRA token-bucket rate
+  limiter, minimum-interval pacer, and RAII concurrency gate with `Wait` and
+  `Reject` strategies) and `Throttled<I>` interpreter wrapper.
+- Extended `Retry<I>` interpreter with `with_backoff`, `with_max_delay`, `when`,
+  `when_code`, `when_codes`, `with_delay_for`, and `with_throttle`.
+- Bounded parallel execution via `Node::with_workers(NonZeroUsize)`.
+- Runnable `examples/retry_throttle.rs` example.
+
 ## [0.1.0] - 2026-08-20
 
 First release. A redesign of the [Ruby berylx gem](https://github.com/minamorl/berylx)
@@ -34,4 +54,5 @@ for Rust rather than a transliteration of it.
 - The darkcore Freer effect substrate — the workflow tree is already the IR.
 - `async`, because `async fn` in traits is not `dyn`-safe.
 
+[0.2.0]: https://github.com/minamorl/berylx-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/minamorl/berylx-rs/releases/tag/v0.1.0

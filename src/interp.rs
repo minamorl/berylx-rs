@@ -1,14 +1,17 @@
 //! Running a workflow, and wrapping how it runs.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
+use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::Error;
 use crate::node::{Node, OnErr, Task};
 use crate::outcome::Outcome;
+use crate::resilience::{rate_limited_error, Backoff, RetryPolicy, RetryState, Throttle};
+
+type InterpPredicate = Arc<dyn Fn(&Error) -> bool + Send + Sync>;
+type InterpDelaySelector = Arc<dyn Fn(&Error, u32) -> Option<Duration> + Send + Sync>;
 
 /// Decides what actually happens when the walk reaches a task.
 ///
@@ -18,6 +21,14 @@ use crate::outcome::Outcome;
 pub trait Interpreter<S> {
     /// Handles one task. [`Real`] calls it; others may not.
     fn run_task(&self, task: &Task<S>, state: S) -> Outcome<S>;
+
+    /// Reports whether this interpreter is only planning without performing work.
+    ///
+    /// Node-level [`Node::Retry`] and [`Node::Throttle`] check this so dry runs
+    /// never sleep or consume rate-limit quota.
+    fn is_dry_run(&self) -> bool {
+        false
+    }
 }
 
 /// The interpreter that actually performs the work.
@@ -62,6 +73,10 @@ impl<S> Interpreter<S> for DryRun {
         self.planned.lock().expect("dry-run plan poisoned").push(task.name().to_owned());
         Outcome::Ok(state)
     }
+
+    fn is_dry_run(&self) -> bool {
+        true
+    }
 }
 
 /// Records every task an inner interpreter runs, then delegates to it.
@@ -93,22 +108,10 @@ impl<S, I: Interpreter<S>> Interpreter<S> for Audit<I> {
         self.seen.lock().expect("audit log poisoned").push(task.name().to_owned());
         self.inner.run_task(task, state)
     }
-}
 
-/// How long to wait between retry attempts.
-///
-/// The default is exponential backoff with jitter, because a retry loop that
-/// hammers a struggling dependency with no pause is usually worse than not
-/// retrying at all. Jitter matters as much as the backoff: without it, every
-/// caller that failed at the same moment retries at the same moment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Backoff {
-    /// Wait `base * 2^(attempt - 1)`, scaled by a random factor in `[0.5, 1.5)`.
-    #[default]
-    ExponentialJitter,
-    /// Retry immediately. Useful in tests, and for work with no shared
-    /// dependency to overwhelm.
-    None,
+    fn is_dry_run(&self) -> bool {
+        self.inner.is_dry_run()
+    }
 }
 
 /// Retries a failing task, handing each attempt the state the last one reached.
@@ -123,17 +126,36 @@ pub enum Backoff {
 ///
 /// assert_eq!(run_with(&flaky, 0, &Retry::without_backoff(Real, 3)).ok(), Some(2));
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct Retry<I> {
     inner: I,
     attempts: u32,
     backoff: Backoff,
     base_delay: Duration,
+    max_delay: Option<Duration>,
+    predicate: Option<InterpPredicate>,
+    delay_for: Option<InterpDelaySelector>,
+    throttle: Option<Throttle>,
+}
+
+impl<I: fmt::Debug> fmt::Debug for Retry<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Retry")
+            .field("inner", &self.inner)
+            .field("attempts", &self.attempts)
+            .field("backoff", &self.backoff)
+            .field("base_delay", &self.base_delay)
+            .field("max_delay", &self.max_delay)
+            .field("has_predicate", &self.predicate.is_some())
+            .field("has_delay_for", &self.delay_for.is_some())
+            .field("throttle", &self.throttle)
+            .finish()
+    }
 }
 
 impl<I> Retry<I> {
     /// The default base delay before the first retry.
-    pub const DEFAULT_BASE_DELAY: Duration = Duration::from_millis(100);
+    pub const DEFAULT_BASE_DELAY: Duration = RetryPolicy::<()>::DEFAULT_BASE_DELAY;
 
     /// Wraps `inner` so each task is tried up to `attempts` times, pausing
     /// between attempts with exponential backoff and jitter.
@@ -146,6 +168,10 @@ impl<I> Retry<I> {
             attempts: attempts.max(1),
             backoff: Backoff::ExponentialJitter,
             base_delay: Self::DEFAULT_BASE_DELAY,
+            max_delay: None,
+            predicate: None,
+            delay_for: None,
+            throttle: None,
         }
     }
 
@@ -154,54 +180,173 @@ impl<I> Retry<I> {
         Self { backoff: Backoff::None, ..Self::new(inner, attempts) }
     }
 
-    /// Sets the delay before the first retry. Later retries double it.
+    /// Selects the backoff strategy used between attempts.
+    #[must_use]
+    pub fn with_backoff(mut self, backoff: Backoff) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Sets the delay before the first retry.
     #[must_use]
     pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
         self.base_delay = base_delay;
         self
     }
 
-    /// How long to wait before the retry numbered `attempt` (1 is the first retry).
-    fn delay_before(&self, attempt: u32) -> Duration {
-        match self.backoff {
-            Backoff::None => Duration::ZERO,
-            Backoff::ExponentialJitter => {
-                let factor = 1_u32.checked_shl(attempt - 1).unwrap_or(u32::MAX);
-                let stepped = self.base_delay.saturating_mul(factor);
-                stepped.mul_f64(jitter())
+    /// Caps any computed or dynamic retry delay at `max_delay`.
+    #[must_use]
+    pub fn with_max_delay(mut self, max_delay: Duration) -> Self {
+        self.max_delay = Some(max_delay);
+        self
+    }
+
+    /// Retries only when `predicate` returns `true` for the failure.
+    #[must_use]
+    pub fn when(mut self, predicate: impl Fn(&Error) -> bool + Send + Sync + 'static) -> Self {
+        self.predicate = Some(Arc::new(predicate));
+        self
+    }
+
+    /// Retries only when the failure's [`Error::code`] equals `code`.
+    #[must_use]
+    pub fn when_code(self, code: impl Into<String>) -> Self {
+        let target = code.into();
+        self.when(move |err| err.code() == target)
+    }
+
+    /// Retries only when the failure's [`Error::code`] matches one of `codes`.
+    #[must_use]
+    pub fn when_codes<C, It>(self, codes: It) -> Self
+    where
+        C: Into<String>,
+        It: IntoIterator<Item = C>,
+    {
+        let targets: Vec<String> = codes.into_iter().map(Into::into).collect();
+        self.when(move |err| targets.iter().any(|code| code == err.code()))
+    }
+
+    /// Overrides the wait before a retry using the failure and retry attempt
+    /// number (`1` is the first retry). Returning `None` falls back to
+    /// [`Backoff`].
+    #[must_use]
+    pub fn with_delay_for(
+        mut self,
+        delay_for: impl Fn(&Error, u32) -> Option<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        self.delay_for = Some(Arc::new(delay_for));
+        self
+    }
+
+    /// Acquires capacity from `throttle` before every task attempt.
+    #[must_use]
+    pub fn with_throttle(mut self, throttle: Throttle) -> Self {
+        self.throttle = Some(throttle);
+        self
+    }
+
+    fn should_retry(&self, error: &Error) -> bool {
+        self.predicate.as_ref().map_or(true, |pred| pred(error))
+    }
+
+    /// How long to wait before the retry numbered `attempt` (`1` is the first retry).
+    fn delay_before(&self, error: &Error, attempt: u32) -> Duration {
+        if let Some(selector) = &self.delay_for {
+            if let Some(custom) = selector(error, attempt) {
+                return match self.max_delay {
+                    Some(cap) => custom.min(cap),
+                    None => custom,
+                };
             }
         }
+        self.backoff.compute_delay(self.base_delay, self.max_delay, attempt)
     }
-}
-
-/// A random factor in `[0.5, 1.5)`, without pulling in a random-number crate.
-///
-/// `RandomState` reseeds per instance — that is the whole reason it exists, so
-/// that `HashMap` iteration order cannot be predicted — which is enough entropy
-/// to keep simultaneous callers from retrying in lockstep.
-fn jitter() -> f64 {
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u8(0);
-    let bits = f64::from(u32::try_from(hasher.finish() % 1_000_000).unwrap_or(0));
-    0.5 + bits / 1_000_000.0
 }
 
 impl<S, I: Interpreter<S>> Interpreter<S> for Retry<I> {
     fn run_task(&self, task: &Task<S>, state: S) -> Outcome<S> {
-        let mut outcome = self.inner.run_task(task, state);
-        for attempt in 1..self.attempts {
+        if self.inner.is_dry_run() {
+            return self.inner.run_task(task, state);
+        }
+        let mut current = state;
+        for attempt in 1..=self.attempts {
+            let outcome = match self.throttle.as_ref().map(Throttle::acquire) {
+                Some(Err(wait)) => {
+                    Outcome::Err(current, rate_limited_error(wait).prepend_trace(task.name()))
+                }
+                Some(Ok(_permit)) => self.inner.run_task(task, current),
+                None => self.inner.run_task(task, current),
+            };
             match outcome {
                 ok @ Outcome::Ok(_) => return ok,
-                Outcome::Err(reached, _) => {
-                    let delay = self.delay_before(attempt);
+                Outcome::Err(reached, error) => {
+                    if attempt == self.attempts || !self.should_retry(&error) {
+                        return Outcome::Err(reached, error);
+                    }
+                    let delay = self.delay_before(&error, attempt);
                     if !delay.is_zero() {
                         std::thread::sleep(delay);
                     }
-                    outcome = self.inner.run_task(task, reached);
+                    current = reached;
                 }
             }
         }
-        outcome
+        unreachable!("self.attempts is always at least 1")
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.inner.is_dry_run()
+    }
+}
+
+/// Gates every task executed by an inner [`Interpreter`] behind a shared [`Throttle`].
+///
+/// ```
+/// use std::num::NonZeroUsize;
+/// use std::time::Duration;
+/// use berylx::{run_with, task, Outcome, Real, Throttle, Throttled};
+///
+/// let limiter = Throttle::rate(NonZeroUsize::new(1).unwrap(), Duration::from_secs(1))
+///     .reject_when_limited();
+/// let workflow = task("first", |n: u32| Outcome::Ok(n + 1))
+///     .then(task("second", |n: u32| Outcome::Ok(n + 1)));
+///
+/// let outcome = run_with(&workflow, 0, &Throttled::new(Real, limiter));
+/// assert_eq!(outcome.state(), &1);
+/// assert_eq!(outcome.error().map(berylx::Error::code), Some("rate_limited"));
+/// ```
+#[derive(Clone, Debug)]
+pub struct Throttled<I> {
+    inner: I,
+    throttle: Throttle,
+}
+
+impl<I> Throttled<I> {
+    /// Wraps `inner` so every task acquires capacity from `throttle` before running.
+    pub fn new(inner: I, throttle: Throttle) -> Self {
+        Self { inner, throttle }
+    }
+
+    /// Returns the shared throttle held by this interpreter.
+    #[must_use]
+    pub fn throttle(&self) -> &Throttle {
+        &self.throttle
+    }
+}
+
+impl<S, I: Interpreter<S>> Interpreter<S> for Throttled<I> {
+    fn run_task(&self, task: &Task<S>, state: S) -> Outcome<S> {
+        if self.inner.is_dry_run() {
+            return self.inner.run_task(task, state);
+        }
+        match self.throttle.acquire() {
+            Ok(_permit) => self.inner.run_task(task, state),
+            Err(wait) => Outcome::Err(state, rate_limited_error(wait).prepend_trace(task.name())),
+        }
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.inner.is_dry_run()
     }
 }
 
@@ -260,6 +405,63 @@ where
             ok @ Outcome::Ok(_) => ok,
             Outcome::Err(reached, error) => recover(reached, error).prepend_trace(name.clone()),
         },
+        Node::Retry { body, policy } => run_retry(body, policy, state, interp),
+        Node::Throttle { body, throttle } => run_throttle(body, throttle, state, interp),
+    }
+}
+
+fn run_retry<S, I>(body: &Node<S>, policy: &RetryPolicy<S>, state: S, interp: &I) -> Outcome<S>
+where
+    S: Clone + Send,
+    I: Interpreter<S> + Sync,
+{
+    if interp.is_dry_run() {
+        return run_with(body, state, interp);
+    }
+
+    let initial = match policy.state_mode() {
+        RetryState::Rewind => Some(state.clone()),
+        RetryState::Carry => None,
+    };
+    let mut current = state;
+
+    for attempt in 1..=policy.attempts() {
+        let outcome = match policy.throttle().map(Throttle::acquire) {
+            Some(Err(wait)) => Outcome::Err(current, rate_limited_error(wait)),
+            Some(Ok(_permit)) => run_with(body, current, interp),
+            None => run_with(body, current, interp),
+        };
+        match outcome {
+            ok @ Outcome::Ok(_) => return ok,
+            Outcome::Err(reached, error) => {
+                if attempt == policy.attempts() || !policy.should_retry(&error) {
+                    return Outcome::Err(reached, error);
+                }
+                let delay = policy.delay_before(&reached, &error, attempt);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                current = match &initial {
+                    Some(start) => start.clone(),
+                    None => reached,
+                };
+            }
+        }
+    }
+    unreachable!("RetryPolicy::attempts is always at least 1")
+}
+
+fn run_throttle<S, I>(body: &Node<S>, throttle: &Throttle, state: S, interp: &I) -> Outcome<S>
+where
+    S: Clone + Send,
+    I: Interpreter<S> + Sync,
+{
+    if interp.is_dry_run() {
+        return run_with(body, state, interp);
+    }
+    match throttle.acquire() {
+        Ok(_permit) => run_with(body, state, interp),
+        Err(wait) => Outcome::Err(state, rate_limited_error(wait).prepend_trace("throttle")),
     }
 }
 

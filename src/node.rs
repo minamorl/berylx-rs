@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::error::Error;
 use crate::outcome::Outcome;
+use crate::resilience::{RetryPolicy, Throttle};
 
 type Run<S> = Arc<dyn Fn(S) -> Outcome<S> + Send + Sync>;
 type Predicate<S> = Arc<dyn Fn(&S) -> bool + Send + Sync>;
@@ -154,6 +155,20 @@ pub enum Node<S> {
         /// Turns a failure and the state it reached back into an outcome.
         recover: Recover<S>,
     },
+    /// Retries `body` according to `policy` when it returns [`Outcome::Err`].
+    Retry {
+        /// The workflow retried on qualifying failures.
+        body: Box<Node<S>>,
+        /// Attempt limit, backoff, error filter, state mode, and optional throttle.
+        policy: RetryPolicy<S>,
+    },
+    /// Gates `body` behind a shared [`Throttle`].
+    Throttle {
+        /// The workflow gated by `throttle`.
+        body: Box<Node<S>>,
+        /// Shared rate limiter / concurrency gate.
+        throttle: Throttle,
+    },
 }
 
 impl<S> fmt::Debug for Node<S> {
@@ -175,6 +190,12 @@ impl<S> fmt::Debug for Node<S> {
                 .field("name", name)
                 .field("body", body)
                 .finish_non_exhaustive(),
+            Node::Retry { body, policy } => {
+                f.debug_struct("Retry").field("body", body).field("policy", policy).finish()
+            }
+            Node::Throttle { body, throttle } => {
+                f.debug_struct("Throttle").field("body", body).field("throttle", throttle).finish()
+            }
         }
     }
 }
@@ -236,6 +257,31 @@ impl<S> Node<S> {
         recover: impl Fn(S, Error) -> Outcome<S> + Send + Sync + 'static,
     ) -> Node<S> {
         Node::Rescue { name: name.into(), body: Box::new(self), recover: Arc::new(recover) }
+    }
+
+    /// Retries this node up to `attempts` times using exponential backoff with
+    /// jitter and carrying the reached state into the next attempt.
+    ///
+    /// For custom backoff, error filtering, `Retry-After` delays, rewinding, or
+    /// throttling, use [`Node::retry_with`].
+    #[must_use]
+    pub fn retry(self, attempts: u32) -> Node<S> {
+        self.retry_with(RetryPolicy::new(attempts))
+    }
+
+    /// Retries this node according to `policy`.
+    #[must_use]
+    pub fn retry_with(self, policy: RetryPolicy<S>) -> Node<S> {
+        Node::Retry { body: Box::new(self), policy }
+    }
+
+    /// Gates this node behind a shared [`Throttle`].
+    ///
+    /// Cloning a [`Throttle`] and passing it to multiple nodes or parallel
+    /// branches shares one rate/concurrency budget across all of them.
+    #[must_use]
+    pub fn throttle(self, throttle: Throttle) -> Node<S> {
+        Node::Throttle { body: Box::new(self), throttle }
     }
 
     /// Switches a parallel node to [`OnErr::Accumulate`]. A no-op elsewhere.
@@ -307,6 +353,8 @@ impl<S> Node<S> {
             Node::Par { .. } => "par",
             Node::Branch { .. } => "branch",
             Node::Rescue { name, .. } => name,
+            Node::Retry { .. } => "retry",
+            Node::Throttle { .. } => "throttle",
         }
     }
 
@@ -339,7 +387,9 @@ impl<S> Node<S> {
                     node.collect_tasks(found);
                 }
             }
-            Node::Rescue { body, .. } => body.collect_tasks(found),
+            Node::Rescue { body, .. } | Node::Retry { body, .. } | Node::Throttle { body, .. } => {
+                body.collect_tasks(found);
+            }
         }
     }
 }

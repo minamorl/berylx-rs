@@ -56,8 +56,13 @@
 //! - [`Error`] — a failure that knows its code, its failing node and its route.
 //! - [`Node`] — a composed workflow, as a value you can inspect and render.
 //! - [`Root`] — the single owner of committed state.
-//! - [`Interpreter`] — what running a task *means*, so retry, dry-run and audit
-//!   are added by wrapping rather than by editing the workflow.
+//! - [`Interpreter`] — what running a task *means*, so retry, throttling,
+//!   dry-run and audit are added by wrapping rather than by editing the
+//!   workflow.
+//! - [`RetryPolicy`] and [`Throttle`] — node-level retry policies (attempt
+//!   limits, backoff strategies, error filtering, dynamic `Retry-After` delays,
+//!   carry vs rewind state) and shareable rate/concurrency gates attached with
+//!   [`Node::retry`], [`Node::retry_with`], and [`Node::throttle`].
 //!
 //! # Composing
 //!
@@ -106,21 +111,26 @@ mod graph;
 mod interp;
 mod node;
 mod outcome;
+mod resilience;
 mod root;
 
 pub use crate::error::Error;
 pub use crate::graph::{to_dot, to_mermaid};
-pub use crate::interp::{run, run_with, Audit, Backoff, DryRun, Interpreter, Real, Retry};
+pub use crate::interp::{run, run_with, Audit, DryRun, Interpreter, Real, Retry, Throttled};
 pub use crate::node::{branch, task, Arm, Branch, Merge, Node, OnErr, Task};
 pub use crate::outcome::Outcome;
+pub use crate::resilience::{
+    Backoff, RetryPolicy, RetryState, Throttle, ThrottlePermit, ThrottleStrategy,
+};
 pub use crate::root::Root;
 
 /// Everything you normally want in scope to write a workflow.
 pub mod prelude {
     pub use crate::error::Error;
-    pub use crate::interp::{run, run_with, Backoff, DryRun, Interpreter, Real, Retry};
+    pub use crate::interp::{run, run_with, DryRun, Interpreter, Real, Retry, Throttled};
     pub use crate::node::{branch, task, Merge, Node, OnErr};
     pub use crate::outcome::Outcome;
+    pub use crate::resilience::{Backoff, RetryPolicy, RetryState, Throttle, ThrottleStrategy};
     pub use crate::root::Root;
 }
 
