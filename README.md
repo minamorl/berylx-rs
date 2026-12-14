@@ -113,33 +113,71 @@ Because merging two states of your own type has no safe default — anything
 automatic silently drops one branch's work — you say what it means, either by
 implementing `Merge` or by passing a closure to `.par_with()`.
 
-## Retry, dry-run and audit are wrapped on, not written in
+## Retry, throttling, dry-run and audit
 
-The workflow tree says _what_ the work is. An `Interpreter` says what running a
-task means. They are separate, so aspects are added without touching the
-workflow:
+Berylx supports retry and throttling in **two ways**:
+
+1. **Per-node combinators** (`node.retry(...)`, `node.retry_with(policy)`, `node.throttle(limiter)`) — scope retry and rate limits to the exact steps that need them (for instance, retry a flaky HTTP fetch without ever retrying a charge), inspect them in `to_dot` / `to_mermaid`, and skip delays/quotas automatically under `DryRun`.
+2. **Interpreter wrappers** (`Retry`, `Throttled`, `DryRun`, `Audit`) — attach cross-cutting policies from outside without modifying the workflow tree.
+
+Because `Outcome::Err` carries the partial state a failed attempt reached, retries can resume from a pagination cursor or honor a server-supplied `Retry-After` delay straight from state — no external HTTP wrapper needed:
 
 ```rust
-use berylx::{run_with, Audit, DryRun, Real, Retry};
+use std::num::NonZeroUsize;
+use std::time::Duration;
+use berylx::{run, task, Backoff, Error, Outcome, RetryPolicy, Throttle};
 
-run_with(&workflow, state, &Real);                     // do it
-run_with(&workflow, state, &DryRun::new());            // list the plan, touch nothing
-run_with(&workflow, state, &Retry::new(Real, 3));      // retry, backing off
-run_with(&workflow, state, &Audit::new(Real));         // record every task run
+#[derive(Clone, Debug, Default)]
+struct SyncJob {
+    cursor: u32,
+    retry_after_ms: Option<u64>,
+}
+
+let api_quota = Throttle::rate(NonZeroUsize::new(5).unwrap(), Duration::from_secs(1));
+
+let policy = RetryPolicy::<SyncJob>::new(4)
+    .with_backoff(Backoff::ExponentialJitter)
+    .with_base_delay(Duration::from_millis(50))
+    .with_max_delay(Duration::from_secs(2))
+    .when_codes(["rate_limited", "timeout"])
+    .with_delay_for(|job, _err, _attempt| job.retry_after_ms.map(Duration::from_millis))
+    .with_throttle(api_quota);
+
+let workflow = task("fetch_page", |mut job: SyncJob| {
+    job.cursor += 1;
+    Outcome::Ok(job)
+})
+.retry_with(policy);
 ```
 
-`Retry` hands each attempt the state the previous one reached — the same
-property that makes compensation possible makes retry meaningful. It waits
-between attempts by default (exponential backoff with jitter, so simultaneous
-callers do not retry in lockstep); `Retry::without_backoff` retries immediately.
+- **State across attempts**: `RetryState::Carry` (the default) hands each attempt the state the previous failure reached; call `.rewind()` (`RetryState::Rewind`) when a task performs non-idempotent mutations before failing.
+- **Backoff strategies**: `Backoff::ExponentialJitter` (default), `Backoff::Exponential`, `Backoff::Linear`, `Backoff::Fixed`, and `Backoff::None`, all optionally capped by `.with_max_delay(...)`.
+- **Shared throttling**: `Throttle::rate`, `Throttle::min_interval`, and `Throttle::concurrency` share one thread-safe quota when cloned across tasks or `.par()` branches. Call `.reject_when_limited()` to fail fast with code `"rate_limited"` instead of sleeping, which composes cleanly inside `.retry_with(...)`.
 
-Interpreters compose by wrapping: `Audit::new(Retry::new(Real, 3))`.
+The workflow tree says _what_ the work is. An `Interpreter` says what running a
+task means. They are separate, so aspects can also be wrapped from the outside:
+
+```rust
+use std::num::NonZeroUsize;
+use std::time::Duration;
+use berylx::{run_with, Audit, DryRun, Real, Retry, Throttle, Throttled};
+
+let limiter = Throttle::rate(NonZeroUsize::new(10).unwrap(), Duration::from_secs(1));
+
+run_with(&workflow, state, &Real);                                       // do it
+run_with(&workflow, state, &DryRun::new());                              // list the plan, touch nothing
+run_with(&workflow, state, &Retry::new(Real, 3).when_code("timeout"));   // retry matching errors
+run_with(&workflow, state, &Throttled::new(Real, limiter));              // share a rate limit
+run_with(&workflow, state, &Audit::new(Real));                           // record every task run
+```
+
+Interpreters compose by wrapping: `Audit::new(Retry::new(Throttled::new(Real, limiter), 3))`.
 
 ## Install
 
 ```toml
 [dependencies]
-berylx = "0.1"
+berylx = "0.2"
 ```
 
 **No dependencies.** Not "few" — zero, including for the concurrency

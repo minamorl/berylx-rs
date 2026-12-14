@@ -165,6 +165,33 @@ impl Builder {
                 }
                 vec![handler]
             }
+            Node::Retry { body, policy } => {
+                let gate = self.vertex(&format!("retry (x{})", policy.attempts()), Shape::Control);
+                for entry in entries {
+                    self.edge(entry, &gate, None);
+                }
+                let exits = self.walk(body, &[gate.clone_of()]);
+                for exit in &exits {
+                    self.edge(exit, &gate, Some("on error"));
+                }
+                if exits.is_empty() {
+                    vec![gate]
+                } else {
+                    exits
+                }
+            }
+            Node::Throttle { body, .. } => {
+                let gate = self.vertex("throttle", Shape::Control);
+                for entry in entries {
+                    self.edge(entry, &gate, None);
+                }
+                let exits = self.walk(body, &[gate.clone_of()]);
+                if exits.is_empty() {
+                    vec![gate]
+                } else {
+                    exits
+                }
+            }
         }
     }
 }
