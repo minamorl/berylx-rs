@@ -12,8 +12,8 @@ use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
 
 use berylx::{
-    run, run_with, task, to_dot, to_mermaid, Audit, DryRun, Error, Merge, Node, OnErr, Outcome,
-    Real, Retry, Root,
+    run, run_with, task, to_dot, to_mermaid, Audit, Conflict, DryRun, Error, Merge, Node, OnErr,
+    Outcome, Real, Retry, Root,
 };
 use common::Trail;
 
@@ -857,8 +857,8 @@ fn parallel_workers_panic_drops_unstarted_closures_and_completed_results_before_
     }
 
     impl Merge for TrackedState {
-        fn merge(left: Self, _right: Self) -> Self {
-            left
+        fn merge(_base: &Self, left: Self, _right: Self) -> Result<Self, Conflict> {
+            Ok(left)
         }
     }
 

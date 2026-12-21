@@ -111,7 +111,10 @@ interpreter:
 
 Because merging two states of your own type has no safe default — anything
 automatic silently drops one branch's work — you say what it means, either by
-implementing `Merge` or by passing a closure to `.par_with()`.
+implementing `Merge` or by passing a closure to `.par_with()`. Either way the
+join is three-way — it sees the state every branch started from — and fallible:
+returning a `Conflict` fails the parallel node with `"merge_conflict"` rather
+than silently keeping one side.
 
 ## Retry, throttling, dry-run and audit
 
@@ -195,8 +198,12 @@ over:
   (`S { charged: true, ..s }`), so your own type _is_ the state. You keep
   compile-time field checking, and connections, handles and `Decimal` can live
   in state — none of which survive a `serde_json::Value`.
-- **The three-way `strict` merge** — it detects conflicting concurrent writes by
-  walking hash keys, which a typed `S` cannot do. `Merge` is yours to define.
+- **A hash-walking `strict` reducer** — berylx-ts's default merge detects
+  conflicting concurrent writes by walking hash keys, which a typed `S` cannot
+  do, so there is still no default. The join itself _is_ three-way and can
+  fail: `Merge` sees the state every branch started from and returns a
+  `Conflict` when two sides changed the same thing incompatibly, which fails
+  the node with the code `"merge_conflict"` and the base state.
 - **The darkcore Freer effect substrate** — berylx already requires the workflow
   to be an inspectable tree, and Rust can walk a tree with `enum` and `match`.
   A second interpretive layer would have bought nothing that `Interpreter`
