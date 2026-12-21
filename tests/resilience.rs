@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use berylx::{
-    run, run_with, task, to_dot, to_mermaid, Audit, Backoff, DryRun, Error, Merge, Node, Outcome,
-    Real, Retry, RetryPolicy, RetryState, Root, Throttle, ThrottleStrategy, Throttled,
+    run, run_with, task, to_dot, to_mermaid, Audit, Backoff, Conflict, DryRun, Error, Merge, Node,
+    Outcome, Real, Retry, RetryPolicy, RetryState, Root, Throttle, ThrottleStrategy, Throttled,
 };
 use common::Trail;
 
@@ -25,8 +25,8 @@ struct FetchState {
 struct PeakCount(usize);
 
 impl Merge for PeakCount {
-    fn merge(left: Self, right: Self) -> Self {
-        Self(left.0 + right.0)
+    fn merge(base: &Self, left: Self, right: Self) -> Result<Self, Conflict> {
+        Ok(Self(left.0 + right.0 - base.0))
     }
 }
 
